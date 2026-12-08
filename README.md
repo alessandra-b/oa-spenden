@@ -129,8 +129,9 @@ Tetto tecnico `MAX_DONATION_CHF` (default 100'000), da confermare con Saferpay e
 - Limiti anti-abuso con Redis: donazioni 10 avvii/ora per IP e 10/giorno per email; adesioni 5/ora e 3/giorno;
   newsletter 5/ora e 3/giorno. Se Redis non risponde i form funzionano comunque (senza limite).
 - Saferpay: le ripetizioni per errori di rete usano lo stesso `RequestId` con `RetryIndicator` crescente.
-- Contatti Brevo: un contatto esistente non viene sovrascritto dai dati di un form (solo aggiunta alla lista;
-  per i donatori si aggiornano livello e data dell'ultima donazione). Alla conferma della newsletter si
+- Contatti Brevo: in un contatto esistente i dati di un form non sovrascrivono i valori presenti (aggiunta alla
+  lista e completamento dei soli campi vuoti; per i donatori si aggiornano livello e data dell'ultima donazione).
+  Le correzioni fatte a mano in Brevo restano. Alla conferma della newsletter si
   registrano data (`NL_OPTIN_DATUM`) e provenienza (`NL_QUELLE`) del consenso.
 - Richiesta di adesione ripetuta entro 30 minuti (stessa email e nome): stessa referenza, nessun nuovo invio.
 - Bozze dei form solo nella scheda del browser, per 60 minuti; la bozza soci non contiene la data di nascita.

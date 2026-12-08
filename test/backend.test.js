@@ -722,10 +722,10 @@ test('newsletter: link cifrato (email non leggibile), utilizzabile una volta, se
     assert.equal(evil.statusCode, 403);
 });
 
-test('Brevo: un contatto esistente non viene sovrascritto dai dati di un form', async () => {
+test('Brevo: un contatto esistente non viene sovrascritto dai dati di un form, i campi vuoti si completano', async () => {
     setEnv(REDIS);
     const state = createMocks();
-    state.brevo.contacts.push({ email: 'bruno@example.ch', attributes: { NOME: 'Bruno', COGNOME: 'Rossi', TELEFON: '+41 91 000 00 00' }, listIds: [5] });
+    state.brevo.contacts.push({ email: 'bruno@example.ch', attributes: { NOME: 'Bruno', COGNOME: '', TELEFON: '+41 91 000 00 00' }, listIds: [5] });
     const init = await startDonation(state, { donor: Object.assign({}, DONOR, { firstName: 'Falso', phone: '+41 79 999 99 99' }) });
     pay(state, 'tok1');
     const r = await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
@@ -733,6 +733,8 @@ test('Brevo: un contatto esistente non viene sovrascritto dai dati di un form', 
     const c = state.brevo.contacts.find((x) => x.email === 'bruno@example.ch');
     assert.equal(c.attributes.NOME, 'Bruno');
     assert.equal(c.attributes.TELEFON, '+41 91 000 00 00');
+    assert.equal(c.attributes.COGNOME, 'Rossi', 'campo vuoto completato');
+    assert.equal(c.attributes.SPRACHE, 'de', 'attributo mancante completato');
     assert.equal(c.attributes.SPENDEN_STUFE, 'FLOW', 'livello dell\'ultima donazione aggiornato');
     assert.equal(c.listIds.length, 2, 'aggiunto alla lista donatori');
 });

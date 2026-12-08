@@ -97,6 +97,10 @@ function createMocks() {
             c.listIds = (c.listIds || []).concat(Number(m[1]));
             return jsonResponse(201, { contacts: { success: body.emails, failure: [] } });
         }
+        if (method === 'GET' && (m = /^\/contacts\/([^/]+@[^/]+)$/.exec(decodeURIComponent(path)))) {
+            const c = state.brevo.contacts.find((x) => x.email === m[1]);
+            return c ? jsonResponse(200, { email: c.email, attributes: c.attributes, listIds: c.listIds }) : jsonResponse(404, { message: 'Contact does not exist' });
+        }
         if (method === 'PUT' && (m = /^\/contacts\/(.+)$/.exec(path))) {
             const c = state.brevo.contacts.find((x) => x.email === decodeURIComponent(m[1]));
             if (!c) return jsonResponse(404, { message: 'Contact does not exist' });
