@@ -396,15 +396,6 @@ test('donazione senza consenso: nessuna chiamata a Webflow', async () => {
     assert.match(admin.htmlContent, /möchte anonym bleiben/);
 });
 
-test('vecchio flusso (cookie oa_donation_token, senza ?o=) funziona ancora', async () => {
-    setEnv();
-    const state = createMocks();
-    state.saferpay.tx.oldtok = { id: 'TXOLD', status: 'AUTHORIZED', amount: '5000', orderId: 'donation-1' };
-    const r = await call(ret, { method: 'GET', query: {}, headers: { cookie: 'oa_donation_token=oldtok; oa_donation_lang=it' } });
-    assert.equal(r.headers.location, 'https://neu.orchestra-aurea.ch/it/danke?status=success');
-    assert.equal(state.saferpay.tx.oldtok.status, 'CAPTURED');
-});
-
 test('allegato statuti non scaricabile: l\'email parte comunque senza allegato', async () => {
     setEnv(Object.assign({ STATUTEN_URL: 'https://cdn.example/statuten.pdf' }, REDIS));
     const state = createMocks();
@@ -517,12 +508,13 @@ test('database archiviato (non raggiungibile): cookie di riserva, incasso ed ema
     assert.equal(state.brevo.emails.length, 3);
 });
 
-test('keepalive: scrive nel database; con CRON_SECRET risponde solo a Vercel', async () => {
+test('keepalive: senza CRON_SECRET non fa nulla, con CRON_SECRET risponde solo a Vercel', async () => {
     const keepalive = require('../api/keepalive');
     setEnv(REDIS);
-    createMocks();
-    const ok = await call(keepalive, { method: 'GET' });
-    assert.equal(ok.statusCode, 200);
+    const state = createMocks();
+    const off = await call(keepalive, { method: 'GET' });
+    assert.equal(off.statusCode, 503);
+    assert.equal(state.redis.calls.length, 0, 'nessun accesso al database');
     process.env.CRON_SECRET = 'segreto';
     const no = await call(keepalive, { method: 'GET' });
     assert.equal(no.statusCode, 401);
@@ -559,4 +551,217 @@ test('cifratura: senza OA_SECRET la chiave si ricava dalla password Saferpay', a
     const enc = secure.encrypt({ a: 1 });
     assert.deepEqual(secure.decrypt(enc), { a: 1 });
     assert.equal(secure.decrypt(enc.slice(0, -3) + 'AAA'), null);
+});
+
+// ---- Revisione tecnica 08.12.2026 -------------------------------------------------------
+
+async function startDonation(state, over) {
+    const body = Object.assign({ amount: 520, currency: 'CHF', lang: 'de', donor: DONOR, termsAccepted: true }, over || {});
+    const res = await call(session, { body });
+    assert.equal(res.statusCode, 200, JSON.stringify(res.body));
+    return lastInit(state);
+}
+
+test('importo diverso da quello dell\'ordine: nessun incasso, nessuna conferma, avviso a info@ (una volta)', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    pay(state, 'tok1');
+    state.saferpay.tx.tok1.amount = '100'; // CHF 1.00 invece di 520.00
+    const r = await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
+    assert.equal(r.headers.location, 'https://neu.orchestra-aurea.ch/de/danke?status=error');
+    assert.equal(state.saferpay.tx.tok1.status, 'AUTHORIZED', 'nessuna Capture');
+    assert.equal(state.saferpay.calls.filter((c) => c.path.endsWith('/Capture')).length, 0);
+    assert.equal(state.brevo.emails.length, 1);
+    assert.match(state.brevo.emails[0].subject, /^ACHTUNG/);
+    assert.equal(state.brevo.emails[0].to[0].email, 'info@orchestra-aurea.ch');
+    const n = await call(notify, { method: 'GET', query: returnQuery(init.Notification.SuccessNotifyUrl) });
+    assert.equal(n.statusCode, 200, 'Saferpay non deve riprovare');
+    assert.equal(state.brevo.emails.length, 1, 'nessun secondo avviso');
+});
+
+test('valuta diversa: nessun incasso', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    pay(state, 'tok1');
+    state.saferpay.tx.tok1.currency = 'EUR';
+    await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
+    assert.equal(state.saferpay.tx.tok1.status, 'AUTHORIZED');
+});
+
+test('Capture fallita e transazione ancora AUTHORIZED: notifica 500, al nuovo tentativo incassa e conferma', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    pay(state, 'tok1');
+    state.saferpay.failNext['/Payment/v1/Transaction/Capture'] = { status: 400, body: { ErrorName: 'GENERAL_ERROR', Behavior: 'DO_NOT_RETRY' } };
+    const q = returnQuery(init.Notification.SuccessNotifyUrl);
+    const first = await call(notify, { method: 'GET', query: q });
+    assert.equal(first.statusCode, 500);
+    assert.equal(state.brevo.emails.length, 0, 'nessuna conferma prima dell\'incasso');
+    const second = await call(notify, { method: 'GET', query: q });
+    assert.equal(second.statusCode, 200);
+    assert.equal(state.saferpay.tx.tok1.status, 'CAPTURED');
+    assert.equal(state.brevo.emails.length, 2);
+});
+
+test('errore di rete verso Saferpay: stessa richiesta ripetuta con lo stesso RequestId', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    pay(state, 'tok1');
+    state.saferpay.failNext['/Payment/v1/PaymentPage/Assert'] = { network: true, times: 1 };
+    const r = await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
+    assert.match(r.headers.location, /status=success$/);
+    const asserts = state.saferpay.calls.filter((c) => c.path.endsWith('/Assert'));
+    assert.equal(asserts.length, 2);
+    assert.equal(asserts[0].body.RequestHeader.RequestId, asserts[1].body.RequestHeader.RequestId);
+    assert.deepEqual(asserts.map((c) => c.body.RequestHeader.RetryIndicator), [0, 1]);
+});
+
+test('stato PENDING: nessuna conferma, un avviso a info@', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    pay(state, 'tok1', 'PENDING');
+    const r = await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
+    assert.match(r.headers.location, /status=incomplete$/);
+    assert.equal(state.brevo.emails.length, 1);
+    assert.match(state.brevo.emails[0].subject, /PENDING/);
+    await call(notify, { method: 'GET', query: returnQuery(init.Notification.SuccessNotifyUrl) });
+    assert.equal(state.brevo.emails.length, 1);
+});
+
+test('email in corso in un\'altra chiamata (blocco attivo): la notifica chiede di riprovare, poi parte una volta', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    const orderId = init.Payment.OrderId;
+    pay(state, 'tok1');
+    state.redis.data.set(`lock:person:${orderId}`, { v: '1', exp: Date.now() + 60000 });
+    const q = returnQuery(init.Notification.SuccessNotifyUrl);
+    const first = await call(notify, { method: 'GET', query: q });
+    assert.equal(first.statusCode, 500);
+    assert.equal(state.brevo.emails.filter((e) => e.tags.includes('oa-donation')).length, 0);
+    state.redis.data.delete(`lock:person:${orderId}`); // blocco scaduto (chiamata interrotta)
+    const second = await call(notify, { method: 'GET', query: q });
+    assert.equal(second.statusCode, 200);
+    assert.equal(state.brevo.emails.filter((e) => e.tags.includes('oa-donation')).length, 1);
+});
+
+test('ordine con token non coerente con i dati cifrati: error, nessun incasso', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const init = await startDonation(state);
+    const key = `order:${init.Payment.OrderId}`;
+    const rec = JSON.parse(state.redis.data.get(key).v);
+    state.saferpay.tx.tok9 = { id: 'TX9', status: 'AUTHORIZED', amount: '52000', orderId: init.Payment.OrderId };
+    rec.token = 'tok9';
+    state.redis.data.get(key).v = JSON.stringify(rec);
+    const r = await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
+    assert.match(r.headers.location, /status=error$/);
+    assert.equal(state.saferpay.tx.tok9.status, 'AUTHORIZED');
+});
+
+test('donazione: paese dal form (default CH), controllato e passato a Saferpay', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    let init = await startDonation(state);
+    assert.equal(init.Payer.BillingAddress.CountryCode, 'CH');
+    init = await startDonation(state, { donor: Object.assign({}, DONOR, { country: 'de' }) });
+    assert.equal(init.Payer.BillingAddress.CountryCode, 'DE');
+    const bad = await call(session, { body: { amount: 50, donor: Object.assign({}, DONOR, { country: 'XX' }), termsAccepted: true } });
+    assert.equal(bad.body.code, 'INVALID_COUNTRY');
+});
+
+test('donazione: limite di avvii per indirizzo IP, origine non autorizzata rifiutata', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    for (let i = 0; i < 10; i++) await startDonation(state, { donor: Object.assign({}, DONOR, { email: `d${i}@example.ch` }) });
+    const over = await call(session, { body: { amount: 50, donor: DONOR, termsAccepted: true } });
+    assert.equal(over.statusCode, 429);
+    const evil = await call(session, { body: { amount: 50, donor: DONOR, termsAccepted: true }, headers: { origin: 'https://evil.example', 'x-forwarded-for': '198.51.100.1' } });
+    assert.equal(evil.statusCode, 403);
+    // il contatore nasce con la scadenza
+    const rl = [...state.redis.data.entries()].find(([k]) => k.startsWith('rl:pay:ip:'));
+    assert.ok(rl[1].exp > Date.now());
+});
+
+test('indirizzi di ritorno e notifica: sempre BACKEND_URL, mai dalle intestazioni della richiesta', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    await call(session, { body: { amount: 50, donor: DONOR, termsAccepted: true }, headers: { 'x-forwarded-host': 'evil.example', host: 'evil.example' } });
+    const init = lastInit(state);
+    assert.match(init.ReturnUrl.Url, /^https:\/\/spenden\.orchestra-aurea\.ch\/api\/return\?/);
+    assert.match(init.Notification.SuccessNotifyUrl, /^https:\/\/spenden\.orchestra-aurea\.ch\/api\/notify\?/);
+});
+
+test('newsletter: link cifrato (email non leggibile), utilizzabile una volta, senza Referer, consenso registrato', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    await call(nlApi, { body: { email: ' Carla@Example.it ', lang: 'it' } });
+    const mail = state.brevo.emails[0];
+    const link = mail.htmlContent.match(/href="(https:\/\/spenden\.orchestra-aurea\.ch\/api\/newsletter\?t=[^"]+)"/)[1].replace(/&amp;/g, '&');
+    const t = decodeURIComponent(new URL(link).searchParams.get('t'));
+    assert.match(t, /^v2\./);
+    assert.ok(!Buffer.from(t.slice(3), 'base64url').toString('latin1').includes('carla'), 'email non in chiaro');
+    const page = await call(nlApi, { method: 'GET', query: { t } });
+    assert.equal(page.headers['referrer-policy'], 'no-referrer');
+    // il bottone della pagina di conferma: con no-referrer il browser manda Origin: null
+    const done = await call(nlApi, { method: 'POST', body: { t }, headers: { origin: 'null' } });
+    assert.equal(done.statusCode, 200);
+    assert.equal(state.brevo.contacts[0].email, 'carla@example.it');
+    assert.match(state.brevo.contacts[0].attributes.NL_OPTIN_DATUM, /^\d{4}-\d{2}-\d{2}$/);
+    assert.equal(state.brevo.contacts[0].attributes.NL_QUELLE, 'footer');
+    const again = await call(nlApi, { method: 'POST', body: { t } });
+    assert.equal(again.statusCode, 200);
+    const subscribeCalls = state.brevo.calls.filter((c) => c.method === 'POST' && c.path === '/contacts');
+    assert.equal(subscribeCalls.length, 1, 'il secondo clic non riscrive il contatto');
+    const evil = await call(nlApi, { method: 'POST', body: { email: 'x@example.ch' }, headers: { origin: 'https://evil.example' } });
+    assert.equal(evil.statusCode, 403);
+});
+
+test('Brevo: un contatto esistente non viene sovrascritto dai dati di un form', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    state.brevo.contacts.push({ email: 'bruno@example.ch', attributes: { NOME: 'Bruno', COGNOME: 'Rossi', TELEFON: '+41 91 000 00 00' }, listIds: [5] });
+    const init = await startDonation(state, { donor: Object.assign({}, DONOR, { firstName: 'Falso', phone: '+41 79 999 99 99' }) });
+    pay(state, 'tok1');
+    const r = await call(ret, { method: 'GET', query: returnQuery(init.ReturnUrl.Url) });
+    assert.match(r.headers.location, /status=success$/);
+    const c = state.brevo.contacts.find((x) => x.email === 'bruno@example.ch');
+    assert.equal(c.attributes.NOME, 'Bruno');
+    assert.equal(c.attributes.TELEFON, '+41 91 000 00 00');
+    assert.equal(c.attributes.SPENDEN_STUFE, 'FLOW', 'livello dell\'ultima donazione aggiornato');
+    assert.equal(c.listIds.length, 2, 'aggiunto alla lista donatori');
+});
+
+test('richiesta di adesione ripetuta entro 30 minuti: stessa referenza, nessun nuovo invio', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    const a = await call(membership, { body: memberBody() });
+    const n = state.brevo.emails.length;
+    const b = await call(membership, { body: memberBody() });
+    assert.equal(b.statusCode, 200);
+    assert.equal(b.body.reference, a.body.reference);
+    assert.equal(state.brevo.emails.length, n);
+});
+
+test('richiesta di adesione: se l\'avviso all\'associazione fallisce si puo\' riprovare subito', async () => {
+    setEnv(REDIS);
+    const state = createMocks();
+    state.brevo.failEmails = 1; // avviso all'associazione: errore temporaneo
+    const a = await call(membership, { body: memberBody() });
+    assert.equal(a.statusCode, 502);
+    const b = await call(membership, { body: memberBody() });
+    assert.equal(b.statusCode, 200);
+    assert.ok(state.brevo.emails.some((e) => e.tags.includes('oa-application-admin')));
+});
+
+test('CORS: senza ALLOWED_ORIGIN nessun sito autorizzato (niente *)', async () => {
+    setEnv({ ALLOWED_ORIGIN: '' });
+    createMocks();
+    const r = await call(membership, { method: 'OPTIONS' });
+    assert.equal(r.headers['access-control-allow-origin'], undefined);
 });

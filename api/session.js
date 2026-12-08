@@ -7,7 +7,14 @@
 const config = require('../lib/config');
 const saferpay = require('../lib/saferpay');
 const orders = require('../lib/orders');
-const { setCors, fail, isNonEmptyString, isValidEmail, isValidPhone, clean, cleanMultiline } = require('../lib/http');
+const store = require('../lib/store');
+const secure = require('../lib/secure');
+const { isCountry } = require('../lib/countries');
+const { setCors, originAllowed, fail, isNonEmptyString, isValidEmail, isValidPhone, clean, cleanMultiline, clientIp, normEmail, redact } = require('../lib/http');
+
+// Limiti contro l'uso abusivo (ogni avvio crea una transazione Saferpay e una voce nel database).
+const LIMIT_IP_PER_HOUR = 10;
+const LIMIT_EMAIL_PER_DAY = 10;
 
 // Il livello dipende SOLO dall'importo (CHF): >= 1000 RESONANCE, >= 500 FLOW, >= 100 PULSE,
 // altrimenti ECHO. Stesse soglie di public/donation-form.js.
@@ -23,6 +30,7 @@ module.exports = async (req, res) => {
     setCors(req, res);
     if (req.method === 'OPTIONS') { res.status(204).end(); return; }
     if (req.method !== 'POST') { fail(res, 405, 'Method not allowed'); return; }
+    if (!originAllowed(req)) { fail(res, 403, 'Forbidden.', { code: 'ORIGIN' }); return; }
 
     try {
         const body = req.body || {};
@@ -56,9 +64,27 @@ module.exports = async (req, res) => {
         if (!isValidPhone(donor.phone)) {
             fail(res, 400, 'Invalid phone.', { code: 'INVALID_PHONE' }); return;
         }
+        // Paese: dal form (selezione, default CH). Le versioni precedenti del form non lo mandano.
+        const country = String(donor.country || 'CH').trim().toUpperCase();
+        if (!isCountry(country)) {
+            fail(res, 400, 'Invalid country.', { code: 'INVALID_COUNTRY' }); return;
+        }
         if (!saferpay.configured()) {
             console.error('Mancano le variabili SAFERPAY_* su Vercel');
             fail(res, 500, 'Server configuration incomplete.', { code: 'CONFIG' }); return;
+        }
+        if (store.enabled()) {
+            try {
+                const ipHits = await store.hit(`rl:pay:ip:${secure.hash(clientIp(req))}`, 3600);
+                const mailHits = await store.hit(`rl:pay:em:${secure.hash(normEmail(donor.email))}`, 86400);
+                if (ipHits > LIMIT_IP_PER_HOUR || mailHits > LIMIT_EMAIL_PER_DAY) {
+                    console.warn('Donazione: troppe richieste', ipHits, mailHits);
+                    fail(res, 429, 'Too many requests.', { code: 'RATE_LIMIT' }); return;
+                }
+            } catch (err) {
+                // Database non raggiungibile: la donazione non si blocca per questo.
+                console.error('Donazione: limite non verificabile (database)', err.message);
+            }
         }
 
         const lang = config.normalizeLang(body.lang);
@@ -77,7 +103,7 @@ module.exports = async (req, res) => {
             address: clean(donor.address, 100),
             postalCode: clean(donor.postalCode, 20),
             city: clean(donor.city, 100),
-            country: 'CH', // il form donazioni non chiede il paese (come il form precedente)
+            country,
             email: clean(donor.email, 100),
             phone: clean(donor.phone, 30)
         };
@@ -91,7 +117,7 @@ module.exports = async (req, res) => {
                 Street: person.address,
                 Zip: person.postalCode,
                 City: person.city,
-                CountryCode: 'CH',
+                CountryCode: country,
                 Email: person.email,
                 Phone: person.phone
             }
@@ -100,7 +126,8 @@ module.exports = async (req, res) => {
         if (result.cookies.length) res.setHeader('Set-Cookie', result.cookies);
         res.status(200).json({ redirectUrl: result.redirectUrl });
     } catch (err) {
-        console.error('Errore in /api/session', err.name, err.message, err.raw ? JSON.stringify(err.raw) : '');
+        // Nel log solo nome e messaggio dell'errore (niente risposta completa del provider, niente email).
+        console.error('Errore in /api/session', err.name, redact(err.message));
         if (err instanceof saferpay.SaferpayError) {
             fail(res, 502, 'Payment provider error.', { code: 'PROVIDER' }); return;
         }

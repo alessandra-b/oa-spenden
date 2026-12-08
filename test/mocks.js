@@ -24,8 +24,9 @@ function createMocks() {
         state.saferpay.calls.push({ path, body });
         if (state.saferpay.failNext[path]) {
             const f = state.saferpay.failNext[path];
-            delete state.saferpay.failNext[path];
-            if (f === 'network') throw new Error('ECONNRESET');
+            // { times: n } = fallisce n volte di seguito (default 1)
+            if (!f.times || --f.times <= 0) delete state.saferpay.failNext[path];
+            if (f === 'network' || f.network) throw new Error('ECONNRESET');
             return jsonResponse(f.status, f.body);
         }
         if (path === '/Payment/v1/PaymentPage/Initialize') {
@@ -43,7 +44,7 @@ function createMocks() {
             if (t.status === 'NOT_STARTED') return jsonResponse(402, { ErrorName: 'TRANSACTION_NOT_STARTED', Behavior: 'DO_NOT_RETRY' });
             if (t.status === 'ABORTED') return jsonResponse(402, { ErrorName: 'TRANSACTION_ABORTED', Behavior: 'DO_NOT_RETRY' });
             return jsonResponse(200, {
-                Transaction: { Type: 'PAYMENT', Status: t.status, Id: t.id, OrderId: t.orderId, Amount: { Value: t.amount, CurrencyCode: 'CHF' } },
+                Transaction: { Type: 'PAYMENT', Status: t.status, Id: t.id, OrderId: t.orderId, Amount: { Value: t.amount, CurrencyCode: t.currency || 'CHF' } },
                 PaymentMeans: { Brand: { PaymentMethod: 'TWINT', Name: 'TWINT' }, DisplayText: 'TWINT' }
             });
         }
@@ -76,7 +77,32 @@ function createMocks() {
         if (method === 'POST' && path === '/contacts/lists') { const l = { id: 100 + state.brevo.lists.length, name: body.name, folderId: body.folderId }; state.brevo.lists.push(l); return jsonResponse(201, { id: l.id }); }
         if (method === 'GET' && path === '/contacts/attributes') return jsonResponse(200, { attributes: state.brevo.attributes.map((n) => ({ name: n, category: 'normal', type: 'text' })) });
         if (method === 'POST' && path.startsWith('/contacts/attributes/normal/')) { state.brevo.attributes.push(path.split('/').pop()); return jsonResponse(201, undefined); }
-        if (method === 'POST' && path === '/contacts') { state.brevo.contacts.push(body); return jsonResponse(201, { id: state.brevo.contacts.length }); }
+        if (method === 'POST' && path === '/contacts') {
+            const existing = state.brevo.contacts.find((c) => c.email === body.email);
+            if (existing && !body.updateEnabled) return jsonResponse(400, { code: 'duplicate_parameter', message: 'Contact already exist' });
+            if (existing) {
+                Object.assign(existing.attributes, body.attributes || {});
+                existing.listIds = Array.from(new Set([].concat(existing.listIds || [], body.listIds || [])));
+                Object.assign(existing, { updateEnabled: body.updateEnabled, emailBlacklisted: body.emailBlacklisted });
+                return jsonResponse(204, undefined);
+            }
+            state.brevo.contacts.push(JSON.parse(JSON.stringify(body)));
+            return jsonResponse(201, { id: state.brevo.contacts.length });
+        }
+        let m;
+        if (method === 'POST' && (m = /^\/contacts\/lists\/(\d+)\/contacts\/add$/.exec(path))) {
+            const c = state.brevo.contacts.find((x) => body.emails.includes(x.email));
+            if (!c) return jsonResponse(400, { code: 'invalid_parameter', message: 'Contact already in list and/or does not exist' });
+            if ((c.listIds || []).includes(Number(m[1]))) return jsonResponse(400, { code: 'invalid_parameter', message: 'Contact already in list and/or does not exist' });
+            c.listIds = (c.listIds || []).concat(Number(m[1]));
+            return jsonResponse(201, { contacts: { success: body.emails, failure: [] } });
+        }
+        if (method === 'PUT' && (m = /^\/contacts\/(.+)$/.exec(path))) {
+            const c = state.brevo.contacts.find((x) => x.email === decodeURIComponent(m[1]));
+            if (!c) return jsonResponse(404, { message: 'Contact does not exist' });
+            Object.assign(c.attributes, body.attributes || {});
+            return jsonResponse(204, undefined);
+        }
         return jsonResponse(404, { message: 'not found ' + path });
     }
 
@@ -168,10 +194,11 @@ function setEnv(extra) {
         SAFERPAY_CUSTOMER_ID: '123456', SAFERPAY_TERMINAL_ID: '17700000', SAFERPAY_API_USERNAME: 'API_1', SAFERPAY_API_PASSWORD: 'pw-test',
         SAFERPAY_ENV: 'test', ALLOWED_ORIGIN: 'https://neu.orchestra-aurea.ch',
         RETURN_PAGE_URL: 'https://neu.orchestra-aurea.ch/{lang}/danke', BREVO_API_KEY: 'brevo-test-key',
-        OA_SECRET: 'test-secret-0123456789-abcdefghij'
+        OA_SECRET: 'test-secret-0123456789-abcdefghij', SAFERPAY_RETRY_DELAY_MS: '1'
     };
     const keys = ['KV_REST_API_URL', 'KV_REST_API_TOKEN', 'UPSTASH_REDIS_REST_URL', 'UPSTASH_REDIS_REST_TOKEN', 'STATUTEN_URL',
-        'MEMBER_RETURN_PAGE_URL', 'SITE_URL', 'BREVO_NEWSLETTER_LIST_ID', 'MEMBERSHIP_FEE_CHF', 'MAIL_TO_ADMIN', 'WEBFLOW_API_TOKEN'];
+        'MEMBER_RETURN_PAGE_URL', 'SITE_URL', 'BREVO_NEWSLETTER_LIST_ID', 'MEMBERSHIP_FEE_CHF', 'MAIL_TO_ADMIN', 'WEBFLOW_API_TOKEN',
+        'BACKEND_URL', 'CRON_SECRET'];
     keys.forEach((k) => delete process.env[k]);
     Object.assign(process.env, base, extra || {});
 }

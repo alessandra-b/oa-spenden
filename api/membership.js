@@ -17,10 +17,11 @@ const mails = require('../lib/mails');
 const newsletter = require('../lib/newsletter');
 const webflow = require('../lib/webflow');
 const { isCountry } = require('../lib/countries');
-const { setCors, fail, isNonEmptyString, isValidEmail, isValidPhone, clean, clientIp, baseUrl } = require('../lib/http');
+const { setCors, originAllowed, fail, isNonEmptyString, isValidEmail, isValidPhone, clean, clientIp, baseUrl, normEmail, redact } = require('../lib/http');
 
 const LIMIT_IP_PER_HOUR = 5;
 const LIMIT_EMAIL_PER_DAY = 3;
+const DEDUPE_TTL = 30 * 60; // stessa richiesta ripetuta entro 30 minuti (doppio clic, rete lenta)
 
 // Anno associativo in corso, dal 1 agosto: "2026/27"
 function associationYear(now = new Date()) {
@@ -63,7 +64,9 @@ module.exports = async (req, res) => {
         return;
     }
     if (req.method !== 'POST') { fail(res, 405, 'Method not allowed'); return; }
+    if (!originAllowed(req)) { fail(res, 403, 'Forbidden.', { code: 'ORIGIN' }); return; }
 
+    let dedupeKey = null;
     try {
         const body = req.body || {};
         const m = body.member || {};
@@ -100,7 +103,7 @@ module.exports = async (req, res) => {
         if (store.enabled()) {
             try {
                 const ipHits = await store.hit(`rl:mb:ip:${secure.hash(clientIp(req))}`, 3600);
-                const mailHits = await store.hit(`rl:mb:em:${secure.hash(m.email)}`, 86400);
+                const mailHits = await store.hit(`rl:mb:em:${secure.hash(normEmail(m.email))}`, 86400);
                 if (ipHits > LIMIT_IP_PER_HOUR || mailHits > LIMIT_EMAIL_PER_DAY) {
                     console.warn('Adesione: troppe richieste', ipHits, mailHits);
                     fail(res, 429, 'Too many requests.', { code: 'RATE_LIMIT' }); return;
@@ -129,6 +132,25 @@ module.exports = async (req, res) => {
             year: associationYear(),
             reference: newReference()
         };
+
+        // Stessa richiesta (stessa email e stesso nome) gia' ricevuta da poco: si risponde con la
+        // stessa referenza senza rimandare le email. Se l'invio fallisce, la chiave si cancella.
+        if (store.enabled()) {
+            const key = `mb:dedupe:${secure.hash([normEmail(person.email), person.firstName.toLowerCase(), person.lastName.toLowerCase()].join('|'))}`;
+            try {
+                if (await store.claim(key, DEDUPE_TTL, { reference: ctx.reference })) {
+                    dedupeKey = key;
+                } else {
+                    const prev = await store.getJson(key);
+                    console.log('Adesione: richiesta ripetuta, nessun nuovo invio', prev && prev.reference);
+                    res.status(200).json({ ok: true, reference: (prev && prev.reference) || ctx.reference });
+                    return;
+                }
+            } catch (err) {
+                console.error('Adesione: controllo doppioni non disponibile (database)', err.message);
+            }
+        }
+
         const statutesUrl = config.statutesUrl(lang);
         const from = { email: config.mail.from(), name: config.mail.fromName() };
         const name = mails.fullName(person);
@@ -142,7 +164,7 @@ module.exports = async (req, res) => {
                     name: mention.name, lastName: person.lastName, email: person.email, level: null, member: true
                 }));
             } catch (err) {
-                console.error('Gönner (adesione):', err.message);
+                console.error('Gönner (adesione):', redact(err.message));
                 supporter.action = 'error';
             }
         }
@@ -159,7 +181,7 @@ module.exports = async (req, res) => {
                 return await brevo.sendEmail(Object.assign({ from: { email: members, name: config.mail.fromName() } }, msg));
             } catch (err) {
                 if (members === from.email || err.status !== 400) throw err;
-                console.error('Adesione: mittente', members, 'rifiutato da Brevo, uso', from.email, err.message);
+                console.error('Adesione: mittente', members, 'rifiutato da Brevo, uso', from.email, redact(err.message));
                 return brevo.sendEmail(Object.assign({ from }, msg));
             }
         };
@@ -182,14 +204,16 @@ module.exports = async (req, res) => {
             }),
             ctx.newsletter ? newsletter.requestOptIn({
                 email: person.email, firstName: person.firstName, lastName: person.lastName,
-                lang, source: 'member', base: baseUrl(req)
+                lang, source: 'member', base: baseUrl()
             }) : Promise.resolve()
         ]);
-        results.filter((r) => r.status === 'rejected').forEach((r) => console.error('Adesione: invio secondario fallito', r.reason && r.reason.message));
+        results.filter((r) => r.status === 'rejected').forEach((r) => console.error(`Adesione ${ctx.reference}: invio secondario fallito`, redact(r.reason && r.reason.message)));
 
         res.status(200).json({ ok: true, reference: ctx.reference });
     } catch (err) {
-        console.error('Errore in /api/membership', err.name, err.message);
+        console.error('Errore in /api/membership', err.name, redact(err.message));
+        // L'avviso all'associazione non e' partito: la persona puo' riprovare subito.
+        if (dedupeKey) await store.release(dedupeKey).catch(() => {});
         fail(res, 502, 'Could not send application.', { code: 'SEND_FAILED' });
     }
 };

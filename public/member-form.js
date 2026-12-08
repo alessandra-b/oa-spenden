@@ -92,6 +92,7 @@
       doneText: 'Wir haben Ihre Anmeldung erhalten und Ihnen eine Bestätigung an {email} geschickt. Der Vorstand meldet sich nach der Prüfung bei Ihnen.',
       noRedirectUrl: 'Keine Weiterleitungs-URL erhalten. Bitte versuchen Sie es erneut.',
       connectionError: 'Verbindungsfehler. Bitte versuchen Sie es erneut.',
+      configError: 'Die Angaben zur Mitgliedschaft konnten nicht geladen werden. Bitte prüfen Sie Ihre Verbindung und versuchen Sie es erneut.',
       redirecting: 'Wird gesendet…',
       proceedPayment: 'Anmeldung senden'
     },
@@ -144,6 +145,7 @@
       doneText: 'We have received your application and sent a confirmation to {email}. The board will get back to you after reviewing it.',
       noRedirectUrl: 'No redirect URL was returned. Please try again.',
       connectionError: 'Connection error. Please try again.',
+      configError: 'The membership details could not be loaded. Please check your connection and try again.',
       redirecting: 'Sending…',
       proceedPayment: 'Send application'
     },
@@ -196,6 +198,7 @@
       doneText: 'Abbiamo ricevuto la tua richiesta e ti abbiamo inviato una conferma a {email}. Il comitato direttivo ti contatterà dopo averla esaminata.',
       noRedirectUrl: 'Nessun URL di reindirizzamento ricevuto. Riprova.',
       connectionError: 'Errore di connessione. Riprova.',
+      configError: 'Non è stato possibile caricare i dati dell’adesione. Controlla la connessione e riprova.',
       redirecting: 'Invio in corso…',
       proceedPayment: 'Invia la richiesta'
     }
@@ -251,6 +254,7 @@
   }
   var state = {
     fee: 100,
+    configOk: false,
     year: associationYear(),
     statutesUrl: '',
     details: emptyDetails(),
@@ -263,15 +267,21 @@
     submitting: false
   };
 
+  // Bozza nella scheda (sessionStorage), al massimo 60 minuti, SENZA la data di nascita.
+  var DRAFT_TTL = 60 * 60 * 1000;
   function saveDraft() {
     try {
-      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ details: state.details, newsletter: state.newsletter, mention: state.mention, mentionName: state.mentionName, mentionNameEdited: state.mentionNameEdited }));
+      var details = Object.assign({}, state.details);
+      delete details.bdDay; delete details.bdMonth; delete details.bdYear;
+      sessionStorage.setItem(STORAGE_KEY, JSON.stringify({ savedAt: Date.now(), details: details, newsletter: state.newsletter, mention: state.mention, mentionName: state.mentionName, mentionNameEdited: state.mentionNameEdited }));
     } catch (e) { /* storage non disponibile */ }
   }
   function loadDraft() {
     try {
       var raw = sessionStorage.getItem(STORAGE_KEY);
-      return raw ? JSON.parse(raw) : null;
+      var d = raw ? JSON.parse(raw) : null;
+      if (d && !(d.savedAt && Date.now() - d.savedAt < DRAFT_TTL)) { sessionStorage.removeItem(STORAGE_KEY); return null; }
+      return d;
     } catch (e) { return null; }
   }
 
@@ -557,6 +567,18 @@
       event.preventDefault();
       if (state.submitting) return;
       clearError();
+      // Quota e anno non caricati dal server: si riprova; senza dati validi non si invia.
+      if (!state.configOk) {
+        state.submitting = true;
+        render();
+        loadConfig().then(function (ok) {
+          state.submitting = false;
+          render();
+          if (ok) submit({ preventDefault: function () {} });
+          else showError(t.configError);
+        });
+        return;
+      }
       var d = state.details;
       var required = ['firstName', 'lastName', 'address', 'postalCode', 'city'];
       for (var i = 0; i < required.length; i++) {
@@ -763,16 +785,21 @@
     render();
 
     // Quota, anno e statuti dal server
-    fetch(CONFIG.endpoint + (CONFIG.endpoint.indexOf('?') < 0 ? '?' : '&') + 'lang=' + lang, { credentials: 'omit' })
-      .then(function (r) { return r.ok ? r.json() : null; })
-      .then(function (cfg) {
-        if (!cfg) return;
-        if (cfg.fee) state.fee = cfg.fee;
-        if (cfg.year) state.year = cfg.year;
-        state.statutesUrl = cfg.statutesUrl || '';
-        render();
-      })
-      .catch(function () { /* restano i valori di default; il server decide comunque l'importo */ });
+    function loadConfig() {
+      return fetch(CONFIG.endpoint + (CONFIG.endpoint.indexOf('?') < 0 ? '?' : '&') + 'lang=' + lang, { credentials: 'omit' })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (cfg) {
+          if (!cfg || !cfg.fee || !cfg.year) return false;
+          state.fee = cfg.fee;
+          state.year = cfg.year;
+          state.statutesUrl = cfg.statutesUrl || '';
+          state.configOk = true;
+          render();
+          return true;
+        })
+        .catch(function () { return false; });
+    }
+    loadConfig();
   }
 
   if (rootEl) {

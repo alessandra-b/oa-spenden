@@ -8,49 +8,14 @@
 //   soci      -> MEMBER_RETURN_PAGE_URL   (pagina "Willkommen")
 // con ?status=success|incomplete|error.
 
-const config = require('../lib/config');
 const secure = require('../lib/secure');
-const saferpay = require('../lib/saferpay');
 const orders = require('../lib/orders');
-const { parseCookies, redirect, query } = require('../lib/http');
-
-// Vecchi cookie del flusso precedente (pagamenti avviati prima di questo aggiornamento).
-const LEGACY_CLEAR = [
-    'oa_donation_token=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0',
-    'oa_donation_lang=; Path=/; HttpOnly; Secure; SameSite=Lax; Max-Age=0'
-];
-
-async function legacy(req, res) {
-    const cookies = parseCookies(req.headers.cookie);
-    const token = cookies.oa_donation_token;
-    const lang = config.normalizeLang(cookies.oa_donation_lang);
-    if (!token) {
-        console.warn('Return: nessun ordine nell\'indirizzo e nessun cookie');
-        redirect(res, orders.landingUrl('donation', lang, 'error'), LEGACY_CLEAR);
-        return;
-    }
-    let status = 'error';
-    try {
-        const a = await saferpay.assert(token);
-        let s = a.Transaction && a.Transaction.Status;
-        if (s === 'AUTHORIZED' && a.Transaction.Id) {
-            const c = await saferpay.capture(a.Transaction.Id);
-            s = (c.Transaction && c.Transaction.Status) || c.Status;
-        }
-        status = s === 'CAPTURED' ? 'success' : s === 'PENDING' ? 'incomplete' : 'error';
-    } catch (err) {
-        console.error('Return (vecchio flusso):', err.name, err.message);
-        status = ['TRANSACTION_ABORTED', 'TRANSACTION_NOT_STARTED'].includes(err.name) ? 'incomplete' : 'error';
-    }
-    redirect(res, orders.landingUrl('donation', lang, status), LEGACY_CLEAR);
-}
+const { redirect, query } = require('../lib/http');
 
 module.exports = async (req, res) => {
     const q = query(req);
     const orderId = String(q.o || '');
     const sig = String(q.s || '');
-
-    if (!orderId) { await legacy(req, res); return; }
 
     const type = orders.typeFromOrderId(orderId);
     if (!orders.isOrderId(orderId) || !secure.verify(orderId, sig)) {

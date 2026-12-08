@@ -122,6 +122,9 @@
       completeFields: 'Compila tutti i campi obbligatori prima di continuare.',
       validEmail: 'Inserisci un indirizzo email valido.',
       validPhone: 'Controlla il numero di telefono.',
+      country: 'Paese',
+      validCountry: 'Scegli il tuo Paese.',
+      tooMany: 'Troppi tentativi. Riprova più tardi.',
       mentionNameMissing: 'Indica con quale nome possiamo citarti.',
       noAmountSelected: 'Non hai selezionato nessun importo: scegli il tuo contributo.',
       atLeastAmount: 'Inserisci almeno CHF {min}.',
@@ -170,6 +173,9 @@
       completeFields: 'Please complete all required fields before continuing.',
       validEmail: 'Please enter a valid email address.',
       validPhone: 'Please check the phone number.',
+      country: 'Country',
+      validCountry: 'Please choose your country.',
+      tooMany: 'Too many attempts. Please try again later.',
       mentionNameMissing: 'Please tell us the name under which we may list you.',
       noAmountSelected: 'You haven\'t selected an amount yet. Please choose your contribution.',
       atLeastAmount: 'Please enter at least CHF {min}.',
@@ -218,6 +224,9 @@
       completeFields: 'Bitte füllen Sie alle Pflichtfelder aus, bevor Sie fortfahren.',
       validEmail: 'Bitte geben Sie eine gültige E-Mail-Adresse ein.',
       validPhone: 'Bitte prüfen Sie die Telefonnummer.',
+      country: 'Land',
+      validCountry: 'Bitte wählen Sie Ihr Land.',
+      tooMany: 'Zu viele Versuche. Bitte versuchen Sie es später erneut.',
       mentionNameMissing: 'Bitte geben Sie an, unter welchem Namen wir Sie nennen dürfen.',
       noAmountSelected: 'Sie haben noch keinen Betrag ausgewählt. Bitte wählen Sie Ihren Beitrag.',
       atLeastAmount: 'Bitte geben Sie einen Betrag von mindestens CHF {min} ein.',
@@ -244,10 +253,32 @@
   }
   var lang = detectLang();
   var t = LABELS[lang];
+  var LOCALES = { de: 'de-CH', en: 'en-GB', it: 'it-CH' };
+
+  // Paesi (ISO 3166-1): stesso elenco di lib/countries.js. I nomi vengono dal browser
+  // (Intl.DisplayNames) nella lingua della pagina; in cima i Paesi piu' probabili.
+  var COUNTRIES = ('AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ ' +
+    'CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR ' +
+    'GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP ' +
+    'KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT ' +
+    'MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW ' +
+    'SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG ' +
+    'UM US UY UZ VA VC VE VG VI VN VU WF WS XK YE YT ZA ZM ZW').split(' ');
+  var TOP_COUNTRIES = ['CH', 'LI', 'DE', 'AT', 'IT', 'FR'];
+
+  function countryName(code) {
+    try {
+      if (window.Intl && Intl.DisplayNames) {
+        return new Intl.DisplayNames([LOCALES[lang]], { type: 'region' }).of(code) || code;
+      }
+    } catch (e) { /* vecchio browser */ }
+    return code;
+  }
+
 
   // ---- STATO --------------------------------------------------------------
   function emptyDetails() {
-    return { firstName: '', lastName: '', address: '', postalCode: '', city: '', email: '', phone: '' };
+    return { firstName: '', lastName: '', address: '', postalCode: '', city: '', country: 'CH', email: '', phone: '' };
   }
   var state = {
     level: 'ECHO',
@@ -266,9 +297,12 @@
   // ---- BOZZA (sessionStorage) --------------------------------------------
   // Rete di sicurezza: se il browser naviga via (es. apertura dei T&C nella stessa
   // scheda su mobile), i dati compilati si ripristinano alla riapertura.
+  // Solo nella scheda (sessionStorage) e per al massimo 60 minuti.
+  var DRAFT_TTL = 60 * 60 * 1000;
   function saveDraft() {
     try {
       sessionStorage.setItem(CONFIG.storageKey, JSON.stringify({
+        savedAt: Date.now(),
         level: state.level,
         selectedAmount: state.selectedAmount,
         customAmount: state.customAmount,
@@ -284,7 +318,9 @@
   function loadDraft() {
     try {
       var raw = sessionStorage.getItem(CONFIG.storageKey);
-      return raw ? JSON.parse(raw) : null;
+      var d = raw ? JSON.parse(raw) : null;
+      if (d && !(d.savedAt && Date.now() - d.savedAt < DRAFT_TTL)) { clearDraft(); return null; }
+      return d;
     } catch (e) { return null; }
   }
   function clearDraft() {
@@ -336,6 +372,8 @@
     '.oa-root .oa-amount-input::-webkit-outer-spin-button,.oa-root .oa-amount-input::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}' +
     '.oa-root .oa-amount-input::placeholder{color:var(--oa-gold);opacity:1;font-size:.9375rem;font-weight:400;letter-spacing:.05em;text-transform:uppercase}' +
     '@media (max-width:480px){.oa-root .oa-amount-input::placeholder{font-size:.8125rem;letter-spacing:.03em}}' +
+    '.oa-root select.oa-input{padding-right:2.75rem;cursor:pointer;background-image:url("data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 width=%2714%27 height=%279%27 viewBox=%270 0 14 9%27%3E%3Cpath d=%27M1 1l6 6 6-6%27 fill=%27none%27 stroke=%27%238a6a2a%27 stroke-width=%272%27/%3E%3C/svg%3E");' +
+    'background-repeat:no-repeat;background-position:right 1rem center}' +
     '.oa-root .oa-fields{display:grid;gap:.75rem}' +
     '.oa-root .oa-row{display:grid;grid-template-columns:1fr 2fr;gap:.75rem}' +
     '.oa-root .oa-note{margin:.75rem 0 0;color:var(--oa-ink);font-size:1rem;line-height:1.5}' +
@@ -396,6 +434,7 @@
             '<input class="oa-input" id="oa-postalCode" name="postalCode" type="text" autocomplete="postal-code" required>' +
             '<input class="oa-input" id="oa-city" name="city" type="text" autocomplete="address-level2" required>' +
           '</div>' +
+          '<select class="oa-input" id="oa-country" name="country" autocomplete="country" required></select>' +
           '<input class="oa-input" id="oa-email" name="email" type="email" autocomplete="email" required>' +
           '<input class="oa-input" id="oa-phone" name="phone" type="tel" autocomplete="tel" required>' +
           '<textarea class="oa-input" id="oa-message" name="message" maxlength="500" rows="3"></textarea>' +
@@ -442,7 +481,7 @@
       amountTitle: $('oa-amount-title'), presets: $('oa-presets'), amount: $('oa-amount'), minNote: $('oa-min-note'),
       detailsTitle: $('oa-details-title'),
       firstName: $('oa-firstName'), lastName: $('oa-lastName'), address: $('oa-address'),
-      postalCode: $('oa-postalCode'), city: $('oa-city'), email: $('oa-email'), phone: $('oa-phone'),
+      postalCode: $('oa-postalCode'), city: $('oa-city'), country: $('oa-country'), email: $('oa-email'), phone: $('oa-phone'),
       message: $('oa-message'), reqNote: $('oa-req-note'), mentionWrap: $('oa-mention-wrap'), mention: $('oa-mention'), mentionText: $('oa-mention-text'), mentionName: $('oa-mention-name'),
       newsletter: $('oa-newsletter'), newsletterPrefix: $('oa-newsletter-prefix'), privacyLink: $('oa-privacy-link'), newsletterSuffix: $('oa-newsletter-suffix'),
       saferpay: $('oa-saferpay'), charges: $('oa-charges'),
@@ -464,6 +503,27 @@
       el[k].setAttribute('aria-label', t[k]);
     });
     el.reqNote.textContent = t.requiredNote;
+    el.country.setAttribute('aria-label', t.country);
+    // Menu Paese
+    (function fillCountries() {
+      var collator = window.Intl && Intl.Collator ? new Intl.Collator(LOCALES[lang]) : null;
+      function add(code) {
+        var o = document.createElement('option');
+        o.value = code;
+        o.textContent = countryName(code);
+        el.country.appendChild(o);
+      }
+      TOP_COUNTRIES.forEach(add);
+      var sep = document.createElement('option');
+      sep.disabled = true;
+      sep.textContent = '──────────';
+      el.country.appendChild(sep);
+      COUNTRIES.filter(function (c) { return TOP_COUNTRIES.indexOf(c) < 0; })
+        .map(function (c) { return { c: c, n: countryName(c) }; })
+        .sort(function (a, b) { return collator ? collator.compare(a.n, b.n) : (a.n < b.n ? -1 : 1); })
+        .forEach(function (x) { add(x.c); });
+    })();
+
     el.message.setAttribute('placeholder', t.message);
     el.message.setAttribute('aria-label', t.message);
     el.mentionText.textContent = t.mentionConsent;
@@ -489,7 +549,8 @@
     function currentAmount() {
       if (state.selectedAmount != null) return state.selectedAmount;
       var n = parseFloat(String(state.customAmount).replace(',', '.'));
-      return isFinite(n) ? n : 0;
+      // arrotondato ai centesimi come fa il server: 99.999 -> 100.00 (livello PULSE)
+      return isFinite(n) ? Math.round(n * 100) / 100 : 0;
     }
     // Livello in cui cade un importo. Senza importo, resta quello da cui si e' partiti.
     function tierFor(amount) {
@@ -595,6 +656,9 @@
 
     function fillInputsFromState() {
       detailKeys.forEach(function (k) { el[k].value = state.details[k] || ''; });
+      el.country.value = state.details.country || 'CH';
+      if (!el.country.value) el.country.value = 'CH';
+      state.details.country = el.country.value;
       el.amount.value = state.selectedAmount != null ? '' : state.customAmount;
       el.newsletter.checked = !!state.newsletter;
       el.message.value = state.message || '';
@@ -700,6 +764,7 @@
             address: d.address.trim(),
             postalCode: d.postalCode.trim(),
             city: d.city.trim(),
+            country: d.country || 'CH',
             email: d.email.trim(),
             phone: d.phone.trim(),
             newsletter: !!state.newsletter
@@ -718,6 +783,8 @@
             if (p.code === 'AMOUNT_TOO_HIGH') showError(fmt(t.amountTooHigh, { max: p.max }));
             else if (p.code === 'AMOUNT_TOO_LOW') showError(fmt(t.atLeastAmount, { min: p.min }));
             else if (p.code === 'INVALID_PHONE') { showError(t.validPhone); el.phone.focus(); }
+            else if (p.code === 'INVALID_COUNTRY') { showError(t.validCountry); el.country.focus(); }
+            else if (p.code === 'RATE_LIMIT') showError(t.tooMany);
             else if (p.code === 'INVALID_MENTION') { showError(t.mentionNameMissing); el.mentionName.focus(); }
             else showError(t.unableToStartPayment);
             state.submitting = false;
@@ -740,6 +807,7 @@
     }
 
     // ---- EVENTI -------------------------------------------------------------
+    el.country.addEventListener('change', function (e) { state.details.country = e.target.value; saveDraft(); });
     detailKeys.forEach(function (k) {
       el[k].addEventListener('input', function (e) {
         state.details[k] = e.target.value;

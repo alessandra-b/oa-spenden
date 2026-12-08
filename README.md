@@ -9,6 +9,7 @@ api/membership.js           socio: GET = quota/anno/statuti, POST = controlla i 
 api/return.js               ritorno del browser da Saferpay: Assert + Capture, email, redirect a Danke/Willkommen
 api/notify.js               notifica server-to-server di Saferpay (stesso lavoro di return.js, anche se il browser non torna)
 api/newsletter.js           newsletter: iscrizione (POST), pagina di conferma (GET ?t=), conferma (POST t)
+api/keepalive.js            cron giornaliero di Vercel che tiene attivo Redis (richiede CRON_SECRET)
 api/yt-thumb.js             anteprime YouTube senza contattare Google (cookie consent)
 
 lib/config.js               tutte le impostazioni (variabili d'ambiente + default)
@@ -16,7 +17,7 @@ lib/orders.js               ordini: avvio pagamento, salvataggio, incasso, email
 lib/saferpay.js             chiamate a Saferpay (Initialize, Assert, Capture)
 lib/brevo.js                chiamate a Brevo (email transazionali, contatti newsletter)
 lib/mails.js                testi e grafica delle email e delle pagine newsletter (DE / EN / IT)
-lib/newsletter.js           double opt-in della newsletter (link firmato valido 7 giorni)
+lib/newsletter.js           double opt-in della newsletter (link cifrato, valido 7 giorni, usabile una volta)
 lib/store.js                Redis (Upstash) facoltativo: ordini, "email gia' inviata", limiti anti-abuso
 lib/secure.js               cifratura dei dati dell'ordine e firme dei link
 lib/http.js, countries.js   aiuti comuni (CORS, cookie, validazioni) e lista dei paesi
@@ -24,15 +25,12 @@ lib/http.js, countries.js   aiuti comuni (CORS, cookie, validazioni) e lista dei
 public/donation-form.js     form donazioni, servito su /donation-form.js
 public/member-form.js       form soci, servito su /member-form.js
 public/newsletter-footer.js collega il form newsletter del footer Webflow a Brevo
-public/test-form.html       pagina di prova donazioni (stesso dominio dell'API)
-public/test-member.html     pagina di prova soci
-public/test-danke.html      finta pagina "Danke/Willkommen" per le prove
 public/cc/                  cookie consent del sito
 
 test/backend.test.js        test automatici delle function (Saferpay, Brevo e Redis finti)
 test/e2e.browser.js         test nel browser (Chromium) di tutti e tre i form, con screenshot in test/screens/
 test/e2e-server.js          server locale usato dai test (anche a mano: node test/e2e-server.js)
-scripts/build-embed.js      genera dist/embed-spenden.html (form donazioni da incollare in Webflow)
+test/pages/                 pagine di prova (form donazioni, soci, finta Danke): solo in locale, non pubblicate
 .env.example                variabili d'ambiente da impostare su Vercel
 ```
 
@@ -47,8 +45,13 @@ scripts/build-embed.js      genera dist/embed-spenden.html (form donazioni da in
    (senza Redis: in un cookie del dominio `spenden.orchestra-aurea.ch`).
 4. La persona paga su Saferpay. Saferpay chiama **prima** `/api/notify` (se c'è Redis) e poi riporta il browser
    su `/api/return`. Entrambi fanno lo stesso lavoro: `Assert`, `Capture`, poi le email.
-   Ogni email è "prenotata" in Redis, quindi parte **una sola volta** anche se notify e return arrivano insieme
-   o Saferpay ripete la notifica.
+   Prima della `Capture` si controlla che importo (in centesimi), valuta CHF e numero d'ordine di Saferpay
+   coincidano con l'ordine salvato: se no, niente incasso, niente conferme e un avviso a `MAIL_TO_ADMIN`.
+   Ogni attività (email, liste, CMS) ha un blocco breve in Redis mentre è in corso e uno stato definitivo
+   scritto solo dopo il successo: parte **una sola volta** anche se notify e return arrivano insieme o Saferpay
+   ripete la notifica, e se un invio si interrompe a metà la notifica successiva lo riprova.
+   Stato `PENDING` o incasso non riuscito: nessuna conferma; per PENDING avviso a `MAIL_TO_ADMIN`
+   (da controllare nel backoffice Saferpay), per l'incasso non riuscito la notifica chiede a Saferpay di riprovare.
 5. Il browser finisce su `.../{lang}/danke?status=…` (donazione) o `.../{lang}/willkommen?status=…` (socio),
    con `status` = `success`, `incomplete` (annullato/rifiutato) o `error`.
 
@@ -117,6 +120,24 @@ Tetto tecnico `MAX_DONATION_CHF` (default 100'000), da confermare con Saferpay e
   "Newsletter Orchestra Aurea" cercata o creata automaticamente) con nome, cognome e lingua (attributo `SPRACHE`).
 - Anti-abuso: campo nascosto anti-bot, massimo 5 richieste all'ora per indirizzo IP e 3 al giorno per email (con Redis).
 
+## Sicurezza (revisione tecnica dell'8 dicembre 2026)
+
+- Nessun endpoint di diagnosi pubblico (`/api/status` rimosso) e nessuna pagina di prova pubblicata.
+- Indirizzi di ritorno, notifica e conferma newsletter sempre da `BACKEND_URL` (mai dalle intestazioni Host).
+- CORS solo per `ALLOWED_ORIGIN` (senza la variabile nessun sito è autorizzato); i POST da un'origine non
+  autorizzata ricevono 403.
+- Limiti anti-abuso con Redis: donazioni 10 avvii/ora per IP e 10/giorno per email; adesioni 5/ora e 3/giorno;
+  newsletter 5/ora e 3/giorno. Se Redis non risponde i form funzionano comunque (senza limite).
+- Saferpay: le ripetizioni per errori di rete usano lo stesso `RequestId` con `RetryIndicator` crescente.
+- Contatti Brevo: un contatto esistente non viene sovrascritto dai dati di un form (solo aggiunta alla lista;
+  per i donatori si aggiornano livello e data dell'ultima donazione). Alla conferma della newsletter si
+  registrano data (`NL_OPTIN_DATUM`) e provenienza (`NL_QUELLE`) del consenso.
+- Richiesta di adesione ripetuta entro 30 minuti (stessa email e nome): stessa referenza, nessun nuovo invio.
+- Bozze dei form solo nella scheda del browser, per 60 minuti; la bozza soci non contiene la data di nascita.
+- Nei log niente risposte complete dei provider e niente indirizzi email.
+- `OA_SECRET` è impostata dal 25.11.2026: **non cambiarla** (cambierebbero le Referenz della lista Gönner e
+  smetterebbero di funzionare i link newsletter già inviati e gli ordini in corso).
+
 ## Perché non i form nativi di Webflow
 
 Pagine, layout, testi e bottoni sono nativi Webflow e si modificano nel Designer. I form di pagamento sono codice
@@ -139,10 +160,10 @@ Nessun testo sotto 1rem (16px).
 ## Come provarlo
 
 - **Test automatici (in locale, senza internet):**
-  `node --test test/backend.test.js` (19 test delle function) e `node test/e2e.browser.js`
+  `node --test test/backend.test.js` (41 test delle function) e `node test/e2e.browser.js`
   (7 prove nel browser: form soci DE/IT/EN, errori, pagamento annullato, donazione, newsletter del footer;
   screenshot di form, email e pagine in `test/screens/`). Serve Node 18+ e, per il secondo, Playwright.
-- **Anteprima a mano:** `node test/e2e-server.js` e apri `http://localhost:4173/test-member.html`
+- **Anteprima a mano:** `node test/e2e-server.js` e apri `http://localhost:4173/test-member.html` (pagine in `test/pages/`)
   (Saferpay e Brevo finti; le email si vedono su `http://localhost:4173/__state`).
 - **Prova reale con Saferpay di test:** sul sito `neu.orchestra-aurea.ch` (dominio `.orchestra-aurea.ch`, necessario
   per il cookie quando Redis non c'è) con `SAFERPAY_ENV=test`. Carte di test: Visa 4111 1111 1111 1111 /

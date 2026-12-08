@@ -11,6 +11,7 @@ const { createMocks, setEnv, REDIS } = require('./mocks');
 function start(port = 4173, opts = {}) {
     setEnv(Object.assign({
         ALLOWED_ORIGIN: `http://localhost:${port}`,
+        BACKEND_URL: `http://localhost:${port}`,
         RETURN_PAGE_URL: `http://localhost:${port}/test-danke.html?lang={lang}`,
         STATUTEN_URL: opts.statutes === false ? '' : `http://localhost:${port}/statuten.pdf`
     }, opts.redis === false ? {} : REDIS));
@@ -82,8 +83,9 @@ function start(port = 4173, opts = {}) {
                 }
                 if (u.pathname === '/statuten.pdf') { res.setHeader('Content-Type', 'application/pdf'); res.end('%PDF-1.4 test'); return; }
                 if (u.pathname === '/__state') { res.setHeader('Content-Type', 'application/json'); res.end(JSON.stringify({ emails: state.brevo.emails, contacts: state.brevo.contacts, tx: state.saferpay.tx })); return; }
+                // Le pagine di prova stanno in test/pages (non vengono pubblicate su Vercel).
                 const file = path.join(__dirname, '..', 'public', u.pathname === '/' ? 'test-member.html' : u.pathname);
-                const testFile = path.join(__dirname, u.pathname);
+                const testFile = path.join(__dirname, 'pages', u.pathname === '/' ? 'test-member.html' : u.pathname);
                 const f = fs.existsSync(file) ? file : fs.existsSync(testFile) ? testFile : null;
                 if (!f) { res.statusCode = 404; res.end('not found'); return; }
                 res.setHeader('Content-Type', f.endsWith('.js') ? 'text/javascript; charset=utf-8' : 'text/html; charset=utf-8');
